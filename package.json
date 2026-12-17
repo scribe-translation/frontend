@@ -10,7 +10,8 @@
     "build": "VITE_NODE_ENV=prod vite build",
     "preview": "vite preview --host 0.0.0.0 --port 5173",
     "kill": "pkill -f 'node'",
-    "lint": "eslint . --ext ts,tsx --report-unused-disable-directives --max-warnings 0"
+    "lint": "eslint . --ext ts,tsx --report-unused-disable-directives --max-warnings 0",
+    "test": "rm -rf .test-build && esbuild $(find src -name '*.test.ts') --bundle --platform=node --format=esm --out-extension:.js=.mjs --outdir=.test-build --outbase=src --log-level=warning && node --test $(find .test-build -name '*.test.mjs')"
   },
   "dependencies": {
     "@emotion/react": "^11.14.0",

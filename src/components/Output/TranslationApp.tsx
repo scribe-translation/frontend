@@ -32,6 +32,11 @@ import {
   markTransportSettling,
   scheduleProactiveReconnect,
 } from '../../utils/socketReconnect'
+import { createTranslationDedupe } from '../../utils/translationDedupe'
+import {
+  shouldSkipDuplicateRegistration,
+  type LastRegistration,
+} from '../../utils/listenerRegistration'
 
 const REGISTRATION_CONFIRM_TIMEOUT_MS = 3000
 const REGISTRATION_MAX_RETRIES = 3
@@ -335,8 +340,7 @@ function TranslationApp() {
   const targetLanguageRef = useRef(targetLanguage) // Ref for target language
   const queueSpeechRef = useRef<((text: string) => void) | null>(null) // Ref for queueSpeech function
   const showLanguageSelectionRef = useRef(true) // Ref to track if user has joined (for socket handlers)
-  const processedTranslationsRef = useRef<Set<string>>(new Set()) // Track processed translations for deduplication
-  const processedMessageIdsRef = useRef<Set<string>>(new Set()) // Track processed messageIds for idempotent display
+  const translationDedupeRef = useRef(createTranslationDedupe()) // Idempotent display: drops redeliveries of the same messageId
   const bubblesContainerRef = useRef<HTMLDivElement>(null)
   const bubblesListRef = useRef<HTMLDivElement>(null)
   const shouldAutoScrollRef = useRef(true)
@@ -629,6 +633,7 @@ function TranslationApp() {
   const registrationRetryCountRef = useRef(0)
   const beginRegistrationConfirmationRef = useRef<(() => void) | null>(null)
   const registerWithServerRef = useRef<(() => void) | null>(null)
+  const lastRegistrationRef = useRef<LastRegistration | null>(null)
   const sessionCodeRef = useRef<string | null>(null)
 
   // Keep ref in sync with state for socket handlers
@@ -846,6 +851,11 @@ function TranslationApp() {
         console.warn('⚠️ Cannot register listener — socket not ready or no language selected')
         return
       }
+      const now = Date.now()
+      if (shouldSkipDuplicateRegistration(lastRegistrationRef.current, socketRef.current.id, lang, now)) {
+        return
+      }
+      lastRegistrationRef.current = { socketId: socketRef.current.id, targetLanguage: lang, at: now }
       console.log(`📡 Registering listener with server: ${lang} → ${CONFIG.BACKEND_URL}`)
       socketRef.current.emit('setTargetLanguage', { targetLanguage: lang })
       beginRegistrationConfirmation()
@@ -1042,38 +1052,11 @@ function TranslationApp() {
       const originalText = data.originalText || 'Unknown'
       const messageId = data.messageId
 
-      // Idempotent display: Check if we've already displayed this messageId
-      if (messageId && processedMessageIdsRef.current.has(messageId)) {
-        console.log(`⚠️ [Idempotent] Skipping already displayed messageId: ${messageId}`)
+      // Idempotent display: the server re-sends the same messageId on retries and
+      // after reconnects. Repeated text with a new messageId is a real repeat.
+      if (!translationDedupeRef.current.shouldDisplay({ messageId, bubbleId: data.bubbleId, originalText })) {
+        console.log(`⚠️ [Idempotent] Skipping redelivered translation: ${messageId ?? bubbleId}`)
         return
-      }
-
-      // Create a unique key combining bubbleId AND text for true duplicate detection
-      // Only skip if we've seen this EXACT combination before
-      const dedupeKey = `${bubbleId}:${originalText.trim()}`
-
-      if (processedTranslationsRef.current.has(dedupeKey)) {
-        console.log('⚠️ Skipping true duplicate:', dedupeKey.substring(0, 60))
-        return
-      }
-
-      // Mark messageId as processed for idempotent display
-      if (messageId) {
-        processedMessageIdsRef.current.add(messageId)
-        // Limit size to prevent memory bloat
-        if (processedMessageIdsRef.current.size > 500) {
-          const iterator = processedMessageIdsRef.current.values()
-          processedMessageIdsRef.current.delete(iterator.next().value)
-        }
-      }
-
-      // Mark as processed
-      processedTranslationsRef.current.add(dedupeKey)
-
-      // Limit the size to prevent memory bloat (keep last 200 entries)
-      if (processedTranslationsRef.current.size > 200) {
-        const iterator = processedTranslationsRef.current.values()
-        processedTranslationsRef.current.delete(iterator.next().value)
       }
 
       const newBubble: TranslationBubble = {
@@ -1210,6 +1193,7 @@ function TranslationApp() {
       clearRegistrationRetry()
       beginRegistrationConfirmationRef.current = null
       registerWithServerRef.current = null
+      lastRegistrationRef.current = null
       hasConnectedOnceRef.current = false
       if (socketRef.current) {
         if ((socketRef.current as any).heartbeatInterval) {
@@ -1303,8 +1287,7 @@ function TranslationApp() {
     setTargetLanguage(getInitialTargetLanguage())
     setTranslationBubbles([])
     setIsRegisteredOnServer(false)
-    // Clear deduplication set
-    processedTranslationsRef.current.clear()
+    lastRegistrationRef.current = null
     // Clear target language on server (removes this client from listener list)
     // but keep socket connected so user can rejoin easily
     if (socketRef.current?.connected) {

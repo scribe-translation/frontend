@@ -12,6 +12,7 @@ import {
   isDisplayMediaAudioDevice,
 } from '../utils/audioInputDevices';
 import { SpeechNoiseGate } from './audioGate';
+import { getHungStreamTimeoutMs } from './hungStreamDetection';
 
 interface SpeechRecognitionConfig {
   languageCode: string;
@@ -77,6 +78,7 @@ class GoogleSpeechService {
   private lastSpeechTime: number = 0; // Track when speech was last detected
   private silenceStartTime: number | null = null; // Track when silence started
   private lastInterimResultTime: number = 0; // Track when we last received an interim result from Google Cloud
+  private consecutiveHungRestarts: number = 0; // Hung-stream restarts since the last transcript; drives backoff
   private streamHealthCheckInterval: NodeJS.Timeout | null = null; // For detecting hung streams
   /** Suppress duplicate Google isFinal after client-side silence finalization for the same bubble */
   private lastClientFinalizedBubbleId: string | null = null;
@@ -156,6 +158,9 @@ class GoogleSpeechService {
         if (!isCurrentBubble) {
           return;
         }
+
+        // Any transcript proves the stream is alive, so the next hung check starts fresh
+        this.consecutiveHungRestarts = 0;
 
         if (data.isFinal) {
           if (data.bubbleId === this.lastClientFinalizedBubbleId) {
@@ -493,6 +498,7 @@ class GoogleSpeechService {
     this.currentTranscript = '';
     this.hasReceivedFinalResult = false;
     this.lastInterimResultTime = Date.now(); // Initialize to current time when starting recognition
+    this.consecutiveHungRestarts = 0;
 
     try {
       // Use modern AudioWorklet if available, fallback to ScriptProcessorNode
@@ -1138,7 +1144,6 @@ class GoogleSpeechService {
       return;
     }
     
-    const STREAM_HUNG_TIMEOUT = 15000; // 15 seconds without interim results while speaking = hung
     const CHECK_INTERVAL = 5000; // Check every 5 seconds
     
     const healthCheck = () => {
@@ -1151,9 +1156,13 @@ class GoogleSpeechService {
       const timeSinceLastSpeech = now - this.lastSpeechTime;
       
       // If we've been speaking recently (within 5 seconds) but haven't received
-      // any interim results for 15+ seconds, the stream is likely hung
-      if (timeSinceLastSpeech < 5000 && timeSinceLastInterim > STREAM_HUNG_TIMEOUT) {
-        console.warn(`⚠️ Stream appears hung: ${Math.round(timeSinceLastInterim / 1000)}s since last interim result while speech is active`);
+      // any interim results for a while, the stream may be hung. Audio that trips
+      // the noise gate (music, singing, room noise) isn't always transcribed, so the
+      // wait grows after each restart that still produced no transcript.
+      const hungTimeout = getHungStreamTimeoutMs(this.consecutiveHungRestarts);
+      if (timeSinceLastSpeech < 5000 && timeSinceLastInterim > hungTimeout) {
+        this.consecutiveHungRestarts++;
+        console.warn(`⚠️ Stream appears hung: ${Math.round(timeSinceLastInterim / 1000)}s since last interim result while speech is active (restart #${this.consecutiveHungRestarts})`);
         
         // Request stream restart from backend
         if (this.socket?.connected) {
